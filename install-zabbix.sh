@@ -113,19 +113,54 @@ psql_zabbix() {
 sql_quote() { printf '%s' "$1" | sed "s/'/''/g"; }
 # SQL 識別子用のエスケープ ( " -> "" )
 sql_ident() { printf '%s' "$1" | sed 's/"/""/g'; }
+# PHP のシングルクォート文字列用のエスケープ ( \ -> \\ 、 ' -> \' )
+# ※ 順序が重要。先にバックスラッシュを処理する
+php_quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g"; }
+
+# /etc/zabbix/nginx.conf の listen / server_name を設定する。
+#
+# 出荷時は server ブロック内で
+#   #        listen          8080;
+#   #        server_name     example.com;
+# のようにコメントアウトされている。コメントを外しつつ値を入れる。
+#
+# 「最初の 1 件だけ」書き換えるのが重要。ファイル全体を対象にすると、
+# ユーザが後から HTTPS 用の server ブロックを足した状態で再実行したときに
+# そちらの listen 443 ssl まで潰してしまい nginx が起動しなくなる。
+set_nginx_directive() {
+  local directive=$1 value=$2 file=$3 tmp
+  tmp=$(mktemp)
+  if ! DIRECTIVE="$directive" VALUE="$value" awk '
+    BEGIN { d = ENVIRON["DIRECTIVE"]; v = ENVIRON["VALUE"]; done = 0 }
+    !done {
+      probe = $0
+      sub(/^[ \t]*#?[ \t]*/, "", probe)
+      if (probe ~ "^" d "[ \t]") { print "        " d " " v ";"; done = 1; next }
+    }
+    { print }
+    END { if (!done) exit 3 }
+  ' "$file" >"$tmp"; then
+    rm -f "$tmp"
+    die "${file} に ${directive} の行が見つかりません。パッケージが想定と異なります。"
+  fi
+  cat "$tmp" >"$file"
+  rm -f "$tmp"
+}
 
 # zabbix-nginx-conf の postinst は /etc/php/<ver>/fpm/pool.d/zabbix-php-fpm.conf を
 # 張るので、それが置かれた PHP バージョンの unit を使う。見つからなければ最新版。
 php_fpm_service() {
   local pool ver unit
-  for pool in /etc/php/*/fpm/pool.d/zabbix-php-fpm.conf; do
-    [[ -e "$pool" ]] || continue
+  # 複数バージョンにリンクがある場合は新しい方を採用する。
+  # pipefail 下では末尾の `|| true` が無いと、該当なしのときに呼び出し元ごと落ちる。
+  pool=$(ls -1d /etc/php/*/fpm/pool.d/zabbix-php-fpm.conf 2>/dev/null | sort -V | tail -1 || true)
+  if [[ -n "$pool" ]]; then
     ver=$(printf '%s' "$pool" | awk -F/ '{print $4}')
     printf 'php%s-fpm.service' "$ver"
     return 0
-  done
+  fi
   unit=$(systemctl list-unit-files --type=service --no-legend 'php*-fpm.service' 2>/dev/null |
-    awk '{print $1}' | sort -V | tail -1)
+    awk '{print $1}' | sort -V | tail -1 || true)
   printf '%s' "${unit:-}"
 }
 
@@ -272,7 +307,10 @@ if [[ "$DB_IS_LOCAL" == "1" ]]; then
   if [[ "$(printf "SELECT 1 FROM pg_database WHERE datname = '%s';\n" "$L_NAME" | psql_super)" == "1" ]]; then
     ok "データベース ${ZBX_DB_NAME} は既存"
   else
-    printf 'CREATE DATABASE "%s" OWNER "%s" ENCODING '"'"'UTF8'"'"';\n' "$I_NAME" "$I_USER" | psql_super >/dev/null
+    # TEMPLATE template0 が無いと、ロケールが C のクラスタで
+    # 「new encoding UTF8 is incompatible with the encoding of the template database」で落ちる
+    printf 'CREATE DATABASE "%s" OWNER "%s" TEMPLATE template0 ENCODING '"'"'UTF8'"'"';\n' \
+      "$I_NAME" "$I_USER" | psql_super >/dev/null
     ok "データベース ${ZBX_DB_NAME} を作成"
   fi
 fi
@@ -302,8 +340,10 @@ else
   [[ -n "$SQL_GZ" ]] || SQL_GZ=$(find /usr/share -name 'server.sql.gz' -path '*postgresql*' -print -quit 2>/dev/null || true)
   [[ -n "$SQL_GZ" ]] || die "初期スキーマ (server.sql.gz) が見つかりません。zabbix-sql-scripts の導入を確認してください。"
 
+  # --single-transaction が無いと、途中で失敗したときに users テーブルだけ
+  # 残って「投入済み」と誤判定され、壊れたまま再実行が通ってしまう
   info "スキーマ投入中: ${SQL_GZ} (1〜2 分)"
-  zcat "$SQL_GZ" | psql_zabbix >/dev/null
+  zcat "$SQL_GZ" | psql_zabbix --single-transaction >/dev/null
   ok "初期スキーマを投入"
 fi
 
@@ -333,21 +373,27 @@ NGINX_CONF=/etc/zabbix/nginx.conf
 [[ -f "$NGINX_CONF" ]] || die "${NGINX_CONF} がありません (zabbix-nginx-conf の導入を確認)。"
 [[ -f "${NGINX_CONF}.orig" ]] || cp -a "$NGINX_CONF" "${NGINX_CONF}.orig"
 
-# 出荷時は server ブロック内の listen / server_name が
-#   #        listen          8080;
-#   #        server_name     example.com;
-# とコメントアウトされている。コメントを外しつつ値を入れる。
-# (# は行頭にあるため元のインデントは捨てて 8 スペースで揃え直す)
-sed -i -E "s|^[[:space:]]*#?[[:space:]]*listen[[:space:]]+[^;]*;|        listen          ${ZBX_WEB_PORT};|" "$NGINX_CONF"
-sed -i -E "s|^[[:space:]]*#?[[:space:]]*server_name[[:space:]]+[^;]*;|        server_name     ${ZBX_SERVER_NAME};|" "$NGINX_CONF"
-grep -qE '^[[:space:]]*listen' "$NGINX_CONF" || die "nginx.conf の listen 行を有効化できませんでした。"
+set_nginx_directive listen      "$ZBX_WEB_PORT"    "$NGINX_CONF"
+set_nginx_directive server_name "$ZBX_SERVER_NAME" "$NGINX_CONF"
+
+# 実際に反映されたかを値まで含めて確認する
+grep -qE "^[[:space:]]*listen[[:space:]]+${ZBX_WEB_PORT};" "$NGINX_CONF" ||
+  die "nginx.conf の listen を ${ZBX_WEB_PORT} に設定できませんでした。"
+grep -qE "^[[:space:]]*server_name[[:space:]]" "$NGINX_CONF" ||
+  die "nginx.conf の server_name を設定できませんでした。"
 ok "nginx: listen ${ZBX_WEB_PORT} / server_name ${ZBX_SERVER_NAME}"
 
-[[ -e /etc/nginx/conf.d/zabbix.conf ]] || ln -s "$NGINX_CONF" /etc/nginx/conf.d/zabbix.conf
+# -e はシンボリックリンクを辿るので、リンク切れが残っていると条件が偽になり
+# ln -s が "File exists" で落ちる。-sfn で無条件に張り直す。
+ln -sfn "$NGINX_CONF" /etc/nginx/conf.d/zabbix.conf
 
-# ポート 80 を使う場合、Ubuntu 既定サイトと衝突するので無効化
+# ポート 80 を使う場合、Ubuntu 既定サイトと衝突するので無効化。
+# アンインストール時に「元々有効だったサイトを勝手に復活させない」ため、
+# こちらで消したという印を残しておく。
 if [[ "$ZBX_WEB_PORT" == "80" && -e /etc/nginx/sites-enabled/default ]]; then
   rm -f /etc/nginx/sites-enabled/default
+  install -d -m 755 /var/lib/zabbix-quickstart
+  : >/var/lib/zabbix-quickstart/nginx-default-site-disabled
   ok "nginx の既定サイト (sites-enabled/default) を無効化"
 fi
 
@@ -362,12 +408,17 @@ if [[ -f "$PHP_FPM_CONF" ]]; then
   ok "PHP-FPM: date.timezone = ${ZBX_TIMEZONE}"
 fi
 
-# 通常は zabbix-nginx-conf の postinst が張ってくれるが、PHP を後から入れた等で
-# 欠けている場合に備えて補完する
-for pool_dir in /etc/php/*/fpm/pool.d; do
-  [[ -d "$pool_dir" ]] || continue
-  [[ -e "${pool_dir}/zabbix-php-fpm.conf" ]] || ln -sf "$PHP_FPM_CONF" "${pool_dir}/zabbix-php-fpm.conf"
-done
+# 通常は zabbix-nginx-conf の postinst が張ってくれる。
+# どのバージョンにも張られていないときだけ、最新の PHP に対して補完する。
+# (全バージョンに張ると同じ /var/run/php/zabbix.sock を複数の php-fpm が
+#  取り合って後から起動した方が bind に失敗する)
+if ! compgen -G '/etc/php/*/fpm/pool.d/zabbix-php-fpm.conf' >/dev/null; then
+  newest_pool=$(printf '%s\n' /etc/php/*/fpm/pool.d | sort -V | tail -1)
+  if [[ -d "$newest_pool" ]]; then
+    ln -sfn "$PHP_FPM_CONF" "${newest_pool}/zabbix-php-fpm.conf"
+    info "PHP-FPM プール設定を補完: ${newest_pool}/zabbix-php-fpm.conf"
+  fi
+fi
 
 PHP_FPM_UNIT=$(php_fpm_service)
 [[ -n "$PHP_FPM_UNIT" ]] || die "php-fpm の systemd ユニットが見つかりません。"
@@ -382,17 +433,23 @@ if [[ "$ZBX_SKIP_SETUP_WIZARD" == "1" ]]; then
   [[ -d /etc/zabbix/web ]] || install -d -m 755 -o www-data -g root /etc/zabbix/web
   WEB_CONF=/etc/zabbix/web/zabbix.conf.php
 
+  # PHP のシングルクォート文字列に埋めるのでエスケープする
+  P_HOST=$(php_quote "$ZBX_DB_HOST")
+  P_NAME=$(php_quote "$ZBX_DB_NAME")
+  P_USER=$(php_quote "$ZBX_DB_USER")
+  P_PASS=$(php_quote "$ZBX_DB_PASSWORD")
+
   cat >"$WEB_CONF" <<PHPEOF
 <?php
 // Zabbix GUI configuration file.
 // Generated by install-zabbix.sh -- 手で編集して構いません。
 
 \$DB['TYPE']       = 'POSTGRESQL';
-\$DB['SERVER']     = '${ZBX_DB_HOST}';
+\$DB['SERVER']     = '${P_HOST}';
 \$DB['PORT']       = '${ZBX_DB_PORT}';
-\$DB['DATABASE']   = '${ZBX_DB_NAME}';
-\$DB['USER']       = '${ZBX_DB_USER}';
-\$DB['PASSWORD']   = '${ZBX_DB_PASSWORD}';
+\$DB['DATABASE']   = '${P_NAME}';
+\$DB['USER']       = '${P_USER}';
+\$DB['PASSWORD']   = '${P_PASS}';
 
 // Schema name. Used for PostgreSQL.
 \$DB['SCHEMA']     = '';
@@ -434,7 +491,9 @@ systemctl restart nginx
 systemctl restart zabbix-server
 [[ "$ZBX_INSTALL_AGENT" == "1" ]] && systemctl restart zabbix-agent2
 
-SERVICES=(zabbix-server nginx "$PHP_FPM_UNIT" postgresql)
+SERVICES=(zabbix-server nginx "$PHP_FPM_UNIT")
+# 外部 DB 利用時は postgresql をこのホストに入れていないので対象外
+[[ "$DB_IS_LOCAL" == "1" ]] && SERVICES+=(postgresql)
 [[ "$ZBX_INSTALL_AGENT" == "1" ]] && SERVICES+=(zabbix-agent2)
 systemctl enable "${SERVICES[@]}" >/dev/null 2>&1 || true
 
@@ -487,11 +546,15 @@ api_response=$(curl -s --max-time 15 -H 'Content-Type: application/json-rpc' \
   -d '{"jsonrpc":"2.0","method":"apiinfo.version","params":{},"id":1}' \
   "${BASE_URL}/api_jsonrpc.php" || true)
 
+# DB に繋がっていないフロントエンドも HTTP 200 で "Database error" を返すため、
+# ここが通って初めて「フロントエンド → DB」まで結線できたと言える
 if grep -q '"result"' <<<"$api_response"; then
   api_version=$(sed -E 's/.*"result":"([^"]+)".*/\1/' <<<"$api_response")
   ok "Zabbix API 応答: version ${api_version}"
 else
-  warn "API から想定外の応答: ${api_response:-（応答なし）}"
+  die "Zabbix API が正常に応答しません (フロントエンド ⇔ DB の接続に失敗している可能性があります)。
+     応答: ${api_response:-（応答なし）}
+     確認: /etc/zabbix/web/zabbix.conf.php と  sudo tail -50 /var/log/nginx/error.log"
 fi
 
 # 既定管理者でログインできるか (DB 読み書きまで通ることの確認)
@@ -509,7 +572,9 @@ fi
 
 # ---------------------------------------------------------------- 完了
 
-PRIMARY_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1)
+# pipefail 下では `|| true` が無いと、既定ルートが無いホストで
+# インストール成功後にここで落ちる
+PRIMARY_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)
 [[ -n "$PRIMARY_IP" ]] || PRIMARY_IP="<このホストの IP>"
 [[ "$ZBX_WEB_PORT" == "80" ]] && URL_SUFFIX="" || URL_SUFFIX=":${ZBX_WEB_PORT}"
 
