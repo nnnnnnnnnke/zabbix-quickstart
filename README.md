@@ -105,7 +105,7 @@ NEW='新しいパスワード'
 sudo -u postgres psql -c "ALTER ROLE zabbix WITH PASSWORD '${NEW}';"
 sudo sed -i "s/^DBPassword=.*/DBPassword=${NEW}/" /etc/zabbix/zabbix_server.conf
 sudo sed -i "s/\$DB\['PASSWORD'\].*/\$DB['PASSWORD']   = '${NEW}';/" /etc/zabbix/web/zabbix.conf.php
-sudo systemctl restart zabbix-server 'php*-fpm'
+sudo systemctl restart zabbix-server 'php*-fpm.service'
 ```
 
 ### Web UI のポート
@@ -158,7 +158,7 @@ systemctl status zabbix-server nginx postgresql
 sudo tail -f /var/log/zabbix/zabbix_server.log
 
 # フロントエンドが 502 を返す
-systemctl status 'php*-fpm'
+systemctl status 'php*-fpm.service'
 sudo tail -f /var/log/nginx/error.log
 
 # DB に繋がるか
@@ -176,8 +176,10 @@ OS 側にロケールが生成されていません（最小構成の Ubuntu に
 sudo apt-get install -y locales
 sudo sed -i 's/^# *\(en_US\.UTF-8 UTF-8\)/\1/; s/^# *\(ja_JP\.UTF-8 UTF-8\)/\1/' /etc/locale.gen
 sudo locale-gen
-sudo systemctl restart 'php*-fpm'
+sudo systemctl restart 'php*-fpm.service'
 ```
+
+> `.service` を省いた `systemctl restart 'php*-fpm'` は **何も再起動せずに終了コード 0 を返します**（systemd のグロブは `.service` 付きのユニット名と照合するため）。ロケールを生成しても php-fpm を再起動しないとエラーは消えません。
 
 生成済みかどうかは `locale -a | grep -Ei 'en_us|ja_jp'` で確認できます。
 

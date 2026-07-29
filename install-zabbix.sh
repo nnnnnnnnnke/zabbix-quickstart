@@ -375,6 +375,14 @@ else
   info "スキーマ投入中: ${SQL_GZ} (1〜2 分)"
   zcat "$SQL_GZ" | psql_zabbix --single-transaction >/dev/null
   ok "初期スキーマを投入"
+
+  # 一括投入直後は統計情報が無く、プランナが極端に悪いプランを選ぶ。
+  # 実機では設定キャッシュ再読み込みのトリガ取得に 12 秒かかり
+  # zabbix_server.log に slow query が並んだ (ANALYZE 後は 13ms)。
+  # autovacuum が拾うまで待たずにここで収集しておく。
+  info "統計情報を収集中 (ANALYZE)"
+  psql_zabbix -c 'ANALYZE' >/dev/null
+  ok "統計情報を収集"
 fi
 
 # ---------------------------------------------------------------- 5. Zabbix Server 設定
