@@ -1,0 +1,70 @@
+# Zabbix をコンテナで手早く動かす版 (Ubuntu 以外 / arm64 でも動く)
+#
+#   cd docker
+#   cp .env.example .env      # 必要なら編集
+#   docker compose up -d
+#   → http://localhost:8080/   Admin / zabbix
+#
+# 停止:            docker compose down
+# データごと削除:  docker compose down -v
+
+name: zabbix-quickstart
+
+x-db-env: &db-env
+  POSTGRES_DB: ${ZBX_DB_NAME:-zabbix}
+  POSTGRES_USER: ${ZBX_DB_USER:-zabbix}
+  POSTGRES_PASSWORD: ${ZBX_DB_PASSWORD:-zabbix}
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: *db-env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ZBX_DB_USER:-zabbix} -d ${ZBX_DB_NAME:-zabbix}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  zabbix-server:
+    image: zabbix/zabbix-server-pgsql:ubuntu-${ZBX_VERSION:-7.0}-latest
+    environment:
+      <<: *db-env
+      DB_SERVER_HOST: postgres
+    ports:
+      - "${ZBX_SERVER_PORT:-10051}:10051"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-pgsql:ubuntu-${ZBX_VERSION:-7.0}-latest
+    environment:
+      <<: *db-env
+      DB_SERVER_HOST: postgres
+      ZBX_SERVER_HOST: zabbix-server
+      PHP_TZ: ${ZBX_TIMEZONE:-Asia/Tokyo}
+    ports:
+      - "${ZBX_WEB_PORT:-8080}:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      zabbix-server:
+        condition: service_started
+    restart: unless-stopped
+
+  # 自分自身を監視するためのエージェント。
+  # フロントエンドの Data collection → Hosts → "Zabbix server" の
+  # インターフェースを 127.0.0.1 から zabbix-agent に変えると値が取れる。
+  zabbix-agent:
+    image: zabbix/zabbix-agent2:ubuntu-${ZBX_VERSION:-7.0}-latest
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_HOSTNAME: Zabbix server
+    restart: unless-stopped
+
+volumes:
+  pgdata:
