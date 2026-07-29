@@ -23,6 +23,10 @@ ZBX_DB_PORT="${ZBX_DB_PORT:-5432}"
 ZBX_WEB_PORT="${ZBX_WEB_PORT:-80}"                # フロントエンドの待ち受けポート
 ZBX_SERVER_NAME="${ZBX_SERVER_NAME:-_}"           # nginx の server_name
 ZBX_TIMEZONE="${ZBX_TIMEZONE:-}"                  # 空ならホストのタイムゾーンを流用
+# フロントエンドが setlocale() で使う OS ロケール。最小構成の Ubuntu には
+# C.UTF-8 しか無く、生成しないと Web UI 上部に
+# 「Locale for language "en_US" is not found on the web server」が出続ける
+ZBX_LOCALES="${ZBX_LOCALES:-en_US.UTF-8 ja_JP.UTF-8}"
 ZBX_INSTALL_AGENT="${ZBX_INSTALL_AGENT:-1}"       # 1 なら同ホストに Agent 2 も入れる
 ZBX_SKIP_SETUP_WIZARD="${ZBX_SKIP_SETUP_WIZARD:-1}" # 1 なら zabbix.conf.php を生成しウィザードを省略
 ZBX_CONFIGURE_FIREWALL="${ZBX_CONFIGURE_FIREWALL:-1}" # ufw が有効なら必要ポートを開ける
@@ -116,6 +120,32 @@ sql_ident() { printf '%s' "$1" | sed 's/"/""/g'; }
 # PHP のシングルクォート文字列用のエスケープ ( \ -> \\ 、 ' -> \' )
 # ※ 順序が重要。先にバックスラッシュを処理する
 php_quote() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e "s/'/\\\\'/g"; }
+
+# /etc/locale.gen の該当行を有効化する。
+# 既に有効ならそのまま、コメント行があれば外す、無ければ追記。
+ensure_locale_entry() {
+  local loc=$1 charset entry tmp
+  charset="UTF-8"
+  case "$loc" in *.*) charset="${loc##*.}" ;; esac
+  entry="${loc} ${charset}"
+
+  [[ -f /etc/locale.gen ]] || : >/etc/locale.gen
+  grep -qxF "$entry" /etc/locale.gen && return 0
+
+  tmp=$(mktemp)
+  ENTRY="$entry" awk '
+    BEGIN { e = ENVIRON["ENTRY"]; done = 0 }
+    {
+      t = $0
+      sub(/^[ \t]*#[ \t]*/, "", t)
+      if (!done && t == e) { print e; done = 1; next }
+      print
+    }
+    END { if (!done) print e }
+  ' /etc/locale.gen >"$tmp"
+  cat "$tmp" >/etc/locale.gen
+  rm -f "$tmp"
+}
 
 # /etc/zabbix/nginx.conf の listen / server_name を設定する。
 #
@@ -482,7 +512,33 @@ PHPEOF
   ok "${WEB_CONF} を生成"
 fi
 
-# ---------------------------------------------------------------- 8. サービス起動
+# ---------------------------------------------------------------- 8. ロケール生成
+
+step "OS ロケールを生成"
+
+# フロントエンドは表示言語ごとに setlocale() を呼ぶ。OS 側に生成されていないと
+# 「Locale for language "en_US" is not found on the web server」が Web UI に出る。
+apt-get install -y -qq locales
+
+locale_added=0
+for loc in $ZBX_LOCALES; do
+  if locale -a 2>/dev/null | tr '[:upper:]' '[:lower:]' | tr -d '-' |
+     grep -qx "$(printf '%s' "$loc" | tr '[:upper:]' '[:lower:]' | tr -d '-')"; then
+    ok "${loc} は生成済み"
+  else
+    ensure_locale_entry "$loc"
+    locale_added=1
+    info "${loc} を /etc/locale.gen に追加"
+  fi
+done
+
+if [[ "$locale_added" == "1" ]]; then
+  info "locale-gen 実行中 (少し時間がかかります)"
+  locale-gen >/dev/null
+  ok "ロケールを生成: ${ZBX_LOCALES}"
+fi
+
+# ---------------------------------------------------------------- 9. サービス起動
 
 step "サービスを起動"
 
@@ -505,7 +561,7 @@ for svc in "${SERVICES[@]}"; do
   fi
 done
 
-# ---------------------------------------------------------------- 9. ファイアウォール
+# ---------------------------------------------------------------- 10. ファイアウォール
 
 if [[ "$ZBX_CONFIGURE_FIREWALL" == "1" ]] && have ufw && ufw status 2>/dev/null | grep -q '^Status: active'; then
   step "ufw に許可ルールを追加"
@@ -514,7 +570,7 @@ if [[ "$ZBX_CONFIGURE_FIREWALL" == "1" ]] && have ufw && ufw status 2>/dev/null 
   [[ "$ZBX_INSTALL_AGENT" == "1" ]] && ufw allow 10050/tcp >/dev/null && ok "10050/tcp (Zabbix Agent)"
 fi
 
-# ---------------------------------------------------------------- 10. 動作確認
+# ---------------------------------------------------------------- 11. 動作確認
 
 step "動作確認"
 

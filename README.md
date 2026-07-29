@@ -63,6 +63,7 @@ sudo ZBX_WEB_PORT=8080 \
 | `ZBX_WEB_PORT` | `80` | Web UI のポート。`80` の場合 nginx の既定サイトを無効化します |
 | `ZBX_SERVER_NAME` | `_` | nginx の `server_name` |
 | `ZBX_TIMEZONE` | ホストの設定 | PHP のタイムゾーン。取得できなければ `Asia/Tokyo` |
+| `ZBX_LOCALES` | `en_US.UTF-8 ja_JP.UTF-8` | 生成する OS ロケール（スペース区切り）。フロントエンドの表示言語に対応するものが必要 |
 | `ZBX_INSTALL_AGENT` | `1` | `0` にすると Agent 2 を入れない |
 | `ZBX_SKIP_SETUP_WIZARD` | `1` | `0` にするとブラウザ上のセットアップウィザードを使う |
 | `ZBX_CONFIGURE_FIREWALL` | `1` | ufw が有効なら必要ポートを開放 |
@@ -166,6 +167,19 @@ PGPASSWORD=zabbix psql -h 127.0.0.1 -U zabbix -d zabbix -c 'SELECT count(*) FROM
 
 **「Zabbix server is not running」と Web UI に出る**
 `/etc/zabbix/web/zabbix.conf.php` の `$ZBX_SERVER` / `$ZBX_SERVER_PORT` と、`zabbix-server` が 10051 を listen しているかを確認してください。
+
+**Web UI に「Locale for language "en_US" is not found on the web server」が出る**
+
+OS 側にロケールが生成されていません（最小構成の Ubuntu には `C.UTF-8` しか無いことがあります）。インストーラは自動で生成しますが、古いバージョンで入れた場合は手動で:
+
+```bash
+sudo apt-get install -y locales
+sudo sed -i 's/^# *\(en_US\.UTF-8 UTF-8\)/\1/; s/^# *\(ja_JP\.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+sudo locale-gen
+sudo systemctl restart 'php*-fpm'
+```
+
+生成済みかどうかは `locale -a | grep -Ei 'en_us|ja_jp'` で確認できます。
 
 **ポート 80 が使えない**
 Apache などが先に掴んでいます。`sudo ZBX_WEB_PORT=8080 ./install-zabbix.sh` で別ポートに。
